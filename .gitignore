@@ -1,0 +1,4 @@
+.env
+build/
+*.dat
+repomix-output.xml

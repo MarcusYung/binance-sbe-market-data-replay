@@ -1,0 +1,4 @@
+external/
+docs/
+build/
+app/live_main_bk.cpp
