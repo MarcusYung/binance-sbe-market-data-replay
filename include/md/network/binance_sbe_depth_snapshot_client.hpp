@@ -78,7 +78,7 @@ private:
     std::mutex mutex_;
     bool cancelled_ = false;
     std::chrono::milliseconds timeout_;
-    boost::asio::io_context* active_ioc_ = nullptr;
+    boost::asio::io_context ioc_;
 };
 
 } // namespace md::network

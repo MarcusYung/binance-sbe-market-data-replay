@@ -8,6 +8,7 @@
 #include <string>
 #include <thread>
 #include <utility>
+#include <functional>
 
 #include "md/decoder/binance_sbe_decoder.hpp"
 #include "md/decoder/binance_sbe_depth_snapshot_decoder.hpp"
@@ -21,6 +22,16 @@
 
 namespace {
 
+std::string current_exception_message() {
+    try {
+        throw; // Re-throws the currently active exception to inspect its type
+    } catch (const std::exception& e) {
+        return e.what();
+    } catch (...) {
+        return "unknown exception";
+    }
+}
+
 struct LiveSessionConfig {
     std::string symbol               = "BTCUSDT";
     std::string ws_host              = "stream-sbe.binance.com";
@@ -33,7 +44,7 @@ struct LiveSessionConfig {
     int snapshot_limit               = 1000;
     std::uint64_t target_live_events = 20;
     std::chrono::seconds max_runtime{15};
-    std::size_t max_snapshot_retries = 3;
+    std::size_t max_snapshot_attempts = 3;
 };
 
 struct LiveSessionResult {
@@ -56,6 +67,20 @@ struct LiveSessionResult {
     std::uint64_t approved_events             = 0;
     std::uint64_t live_events_after_sync      = 0;
     std::uint64_t stale_events                = 0;
+};
+
+struct SessionThreadsGuard {
+    std::function<void()> stop_fn;
+    std::thread snapshot_worker;
+    std::thread consumer;
+    std::thread producer;
+
+    ~SessionThreadsGuard() {
+        stop_fn();
+        if (producer.joinable()) producer.join();
+        if (snapshot_worker.joinable()) snapshot_worker.join();
+        if (consumer.joinable()) consumer.join();
+    }
 };
 
 LiveSessionResult run_live_session(const LiveSessionConfig& config) {
@@ -124,8 +149,8 @@ LiveSessionResult run_live_session(const LiveSessionConfig& config) {
 
                 mailbox.publish(std::move(snap_res));
             }
-        } catch (const std::exception& e) {
-            request_stop(std::string("Snapshot worker exception: ") + e.what(), false);
+        } catch (...) {
+            request_stop("Snapshot worker exception: " + current_exception_message(), false);
         }
     };
 
@@ -149,7 +174,10 @@ LiveSessionResult run_live_session(const LiveSessionConfig& config) {
                 
                 if (maybe_snap) {
                     if (!maybe_snap->success()) {
-                        request_stop("REST snapshot fetch or decode failed", false);
+                        request_stop(
+                            std::string("REST snapshot failed: ") + md::network::to_string(maybe_snap->status),
+                            false
+                        );
                         break;
                     }
 
@@ -175,7 +203,7 @@ LiveSessionResult run_live_session(const LiveSessionConfig& config) {
 
                         case SyncAction::DiscardedStale:
                             result.snapshots_rejected_stale++;
-                            if (result.snapshots_requested < config.max_snapshot_retries) {
+                            if (result.snapshots_requested < config.max_snapshot_attempts) {
                                 result.snapshots_requested++;
                                 need_snapshot.store(true);
                                 std::cout << "Snapshot was older than buffered stream; requesting new snapshot\n";
@@ -276,8 +304,8 @@ LiveSessionResult run_live_session(const LiveSessionConfig& config) {
             }
 
             recorder.flush();
-        } catch (const std::exception& e) {
-            request_stop(std::string("Consumer exception: ") + e.what(), false);
+        } catch (...) {
+            request_stop("Consumer exception: " + current_exception_message(), false);
         }
     };
 
@@ -289,7 +317,18 @@ LiveSessionResult run_live_session(const LiveSessionConfig& config) {
             ws_client.connect();
             connected = true;
             while (!stop_requested.load()) {
-                ws_client.read(local_frame);
+                const auto status = ws_client.read(local_frame);
+                if (status == md::network::WsReadStatus::Cancelled) {
+                    break;
+                }
+                if (status != md::network::WsReadStatus::Success) {
+                    request_stop(
+                        std::string("WebSocket read failed: ") + md::network::to_string(status),
+                        false
+                    );
+                    break;
+                }
+
                 frames_received_atomic.fetch_add(1, std::memory_order_relaxed);
 
                 while (!stop_requested.load()) {
@@ -299,34 +338,42 @@ LiveSessionResult run_live_session(const LiveSessionConfig& config) {
                     std::this_thread::yield();
                 }
             }
-        } catch (const std::exception& e) {
+        } catch (...) {
             if (!stop_requested.load()) {
-                const char* error_message = connected
+                const char* prefix = connected
                     ? "WebSocket read error: "
                     : "WebSocket connect failed: ";
-                request_stop(std::string(error_message) + e.what(), false);
+                request_stop(std::string(prefix) + current_exception_message(), false);
             }
         }
         producer_done.store(true);
     };
 
-    std::thread snapshot_worker(snapshot_worker_task);
-    std::thread consumer(consumer_task);
-    std::thread producer(producer_task);
+    {
+        SessionThreadsGuard threads{
+            [&] {
+                if (!stop_requested.load()) {
+                    request_stop("Session exited unexpectedly during startup", false);
+                }
+            },
+            {}, {}, {}
+        };
 
-    // Controller Watchdog: enforce overall session deadline
-    const auto deadline = std::chrono::steady_clock::now() + config.max_runtime;
-    while (!stop_requested.load()) {
-        if (std::chrono::steady_clock::now() >= deadline) {
-            request_stop("Session deadline timed out before completion", false);
-            break;
+        threads.snapshot_worker = std::thread(snapshot_worker_task);
+        threads.consumer        = std::thread(consumer_task);
+        threads.producer        = std::thread(producer_task);
+
+        // Controller Watchdog: enforce overall session deadline
+        const auto deadline = std::chrono::steady_clock::now() + config.max_runtime;
+        while (!stop_requested.load()) {
+            if (std::chrono::steady_clock::now() >= deadline) {
+                request_stop("Session deadline timed out before completion", false);
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
         }
-        std::this_thread::sleep_for(std::chrono::milliseconds(20));
-    }
+    }   // ~SessionThreadsGuard() automatically join all 3 threads
 
-    producer.join();
-    snapshot_worker.join();
-    consumer.join();
 
     ws_client.close();
     result.frames_received = frames_received_atomic.load(std::memory_order_relaxed);

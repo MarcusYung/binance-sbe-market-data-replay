@@ -1,93 +1,112 @@
-#include <cassert>
 #include <iostream>
+
 #include "md/market_data/sequence_validator.hpp"
+#include "test_utils.hpp"
 
-using md::market_data::SequenceValidator;
 using md::market_data::SequenceResult;
+using md::market_data::SequenceValidator;
+using md::test::check;
 
-// test accepted contiguous case
-void test_scenario_a() {
+void test_contiguous_sequence() {
     SequenceValidator v;
-    assert(v.validate(100, 105) == SequenceResult::AcceptedFirst);
-    assert(v.validate(106, 110) == SequenceResult::AcceptedContiguous);
-    assert(v.validate(111, 120) == SequenceResult::AcceptedContiguous);
-    assert(v.last_update_id() == 120);
+    const auto r1 = v.validate(100, 105);
+    const auto r2 = v.validate(106, 110);
+    const auto r3 = v.validate(111, 120);
+
+    check(r1 == SequenceResult::AcceptedFirst);
+    check(r2 == SequenceResult::AcceptedContiguous);
+    check(r3 == SequenceResult::AcceptedContiguous);
+    check(v.last_update_id() == 120);
 }
 
-// test overlap case
-void test_scenario_b() {
+void test_overlap_sequence() {
     SequenceValidator v;
-    assert(v.validate(100, 110) == SequenceResult::AcceptedFirst);
-    // overlap
-    assert(v.validate(108, 115) == SequenceResult::AcceptedOverlap);
-    assert(v.last_update_id() == 115);
+    const auto r1 = v.validate(100, 110);
+    const auto r2 = v.validate(108, 115);
+
+    check(r1 == SequenceResult::AcceptedFirst);
+    check(r2 == SequenceResult::AcceptedOverlap);
+    check(v.last_update_id() == 115);
 }
 
-// test duplicate sequence
-void test_scenario_c() {
+void test_duplicate_sequence() {
     SequenceValidator v;
-    assert(v.validate(100, 110) == SequenceResult::AcceptedFirst);
-    assert(v.validate(100, 110) == SequenceResult::Stale); // Duplicate
-    assert(v.last_update_id() == 110); // ID shouldn't change
+    const auto r1 = v.validate(100, 110);
+    const auto r2 = v.validate(100, 110);
+
+    check(r1 == SequenceResult::AcceptedFirst);
+    check(r2 == SequenceResult::Stale);
+    check(v.last_update_id() == 110);
 }
 
-// test Stale
-void test_scenario_d() {
+void test_stale_sequence() {
     SequenceValidator v;
-    assert(v.validate(100, 110) == SequenceResult::AcceptedFirst);
-    assert(v.validate(90, 99) == SequenceResult::Stale); // Older event
-    assert(v.last_update_id() == 110); // ID shouldn't change
+    const auto r1 = v.validate(100, 110);
+    const auto r2 = v.validate(90, 99);
+
+    check(r1 == SequenceResult::AcceptedFirst);
+    check(r2 == SequenceResult::Stale);
+    check(v.last_update_id() == 110);
 }
 
-// test Gap
-void test_scenario_e() {
+void test_gap_and_needs_resync() {
     SequenceValidator v;
-    assert(v.validate(100, 110) == SequenceResult::AcceptedFirst);
-    assert(v.validate(115, 120) == SequenceResult::Gap); // Missed 111-114
-    assert(v.is_desynchronized() == true);
-    assert(v.validate(121, 125) == SequenceResult::NeedsResync); // Must reject after desync
+    const auto r1 = v.validate(100, 110);
+    const auto r2 = v.validate(115, 120);
+    const auto r3 = v.validate(121, 125);
+
+    check(r1 == SequenceResult::AcceptedFirst);
+    check(r2 == SequenceResult::Gap);
+    check(v.is_desynchronized());
+    check(r3 == SequenceResult::NeedsResync);
 }
 
-// test gap and reset
-void test_scenario_f() {
+void test_gap_and_reset() {
     SequenceValidator v;
-    assert(v.validate(100, 110) == SequenceResult::AcceptedFirst);
-    assert(v.validate(115, 120) == SequenceResult::Gap);
-    assert(v.is_desynchronized() == true);
-    
+    const auto r1 = v.validate(100, 110);
+    const auto r2 = v.validate(115, 120);
+
+    check(r1 == SequenceResult::AcceptedFirst);
+    check(r2 == SequenceResult::Gap);
+    check(v.is_desynchronized());
+
     v.reset();
-    assert(v.is_initialized() == false);
-    assert(v.is_desynchronized() == false);
-    
-    assert(v.validate(200, 210) == SequenceResult::AcceptedFirst); // Works again!
-    assert(v.last_update_id() == 210);
+    check(!v.is_initialized());
+    check(!v.is_desynchronized());
+
+    const auto r3 = v.validate(200, 210);
+    check(r3 == SequenceResult::AcceptedFirst);
+    check(v.last_update_id() == 210);
 }
 
-// test invalidRange
-void test_scenario_g() {
+void test_invalid_range() {
     SequenceValidator v;
-    assert(v.validate(120, 110) == SequenceResult::InvalidRange); // Malformed
-    assert(v.is_initialized() == false);
+    const auto r1 = v.validate(120, 110);
+
+    check(r1 == SequenceResult::InvalidRange);
+    check(!v.is_initialized());
 }
 
-// test single id
-void test_scenario_h() {
+void test_single_id_sequence() {
     SequenceValidator v;
-    assert(v.validate(100, 100) == SequenceResult::AcceptedFirst); // Single ID
-    assert(v.validate(101, 101) == SequenceResult::AcceptedContiguous); // Single ID contiguous
-    assert(v.last_update_id() == 101);
+    const auto r1 = v.validate(100, 100);
+    const auto r2 = v.validate(101, 101);
+
+    check(r1 == SequenceResult::AcceptedFirst);
+    check(r2 == SequenceResult::AcceptedContiguous);
+    check(v.last_update_id() == 101);
 }
 
 int main() {
-    test_scenario_a();
-    test_scenario_b();
-    test_scenario_c();
-    test_scenario_d();
-    test_scenario_e();
-    test_scenario_f();
-    test_scenario_g();
-    test_scenario_h();
-    
+    test_contiguous_sequence();
+    test_overlap_sequence();
+    test_duplicate_sequence();
+    test_stale_sequence();
+    test_gap_and_needs_resync();
+    test_gap_and_reset();
+    test_invalid_range();
+    test_single_id_sequence();
+
     std::cout << "All Sequence Validator tests passed!\n";
     return 0;
 }

@@ -1,203 +1,166 @@
-#include <iostream>
-#include <cassert> // assert
-#include <thread>
-#include <string>
-#include "md/transport/spsc_ring_buffer.hpp"
-#include "md/transport/frame.hpp"
-#include <cstdlib>
-#include <array>
 #include <cstddef>
 #include <cstdint>
+#include <iostream>
+#include <thread>
+
+#include "md/transport/frame.hpp"
+#include "md/transport/spsc_ring_buffer.hpp"
+#include "test_utils.hpp"
+
+using md::test::check;
 
 int main() {
-	{
+    {
+        std::cout << "=== Basic int test ===\n";
+        md::transport::SPSCRingBuffer<int, 8> rb;
 
-		std::cout << "=== Basic int test ===\n";
+        check(rb.empty());
+        check(!rb.full());
+        check(rb.size() == 0);
 
-		md::transport::SPSCRingBuffer<int, 8> rb;
+        for (int i = 0; i < 8; ++i) {
+            const bool pushed = rb.try_push(i);
+            check(pushed);
+        }
 
-		assert(rb.empty());
-		assert(!rb.full());
-		assert(rb.size() == 0);
+        check(!rb.empty());
+        check(rb.full());
+        check(rb.size() == 8);
 
-		for(int i = 0; i < 8; ++i) {
-			assert(rb.try_push(i));
-		}
+        const bool overflow_push = rb.try_push(99);
+        check(!overflow_push);
 
-		assert(!rb.empty());
-		assert(rb.full());
-		assert(rb.size() == 8);
+        for (int i = 0; i < 8; ++i) {
+            int popped_value = -1;
+            const bool popped = rb.try_pop(popped_value);
+            check(popped);
+            check(popped_value == i);
+        }
 
-		assert(!rb.try_push(99));
+        check(rb.empty());
+        check(!rb.full());
+        check(rb.size() == 0);
 
-		for(int i = 0; i < 8; ++i) {
-			int popped_value;
-			assert(rb.try_pop(popped_value));
-			assert(popped_value == i);
-		}
+        int value = 0;
+        const bool empty_pop = rb.try_pop(value);
+        check(!empty_pop);
+    }
 
-		assert(rb.empty());
-		assert(!rb.full());
-		assert(rb.size() == 0);
-
-		int value = 0;
-		assert(!rb.try_pop(value));
-
-		std::cout << "=== end of Basic int test ===\n";
-
-	}
-
-	{
+    {
         std::cout << "=== Wraparound test ===\n";
         md::transport::SPSCRingBuffer<int, 4> rb;
 
-        for (int i = 1; i < 5; i++) {
+        for (int i = 1; i < 5; ++i) {
             const bool pushed = rb.try_push(i * 10);
-            assert(pushed);
+            check(pushed);
         }
 
-        for (int i = 0; i < 2; i++) {
+        for (int i = 0; i < 2; ++i) {
             int value = 0;
             const bool popped = rb.try_pop(value);
-            assert(popped);
+            check(popped);
         }
 
-        const bool pushed_50 = rb.try_push(50);
-        const bool pushed_60 = rb.try_push(60);
-        assert(pushed_50);
-        assert(pushed_60);
+        check(rb.try_push(50));
+        check(rb.try_push(60));
 
-        for (int i = 3; i < 7; i++) {
+        for (int i = 3; i < 7; ++i) {
             int value = 0;
             const bool popped = rb.try_pop(value);
-            assert(popped);
-            assert(value == i * 10);
+            check(popped);
+            check(value == i * 10);
         }
 
-        assert(rb.empty());
+        check(rb.empty());
     }
 
-	{
-		std::cout << "=== Thread test ===\n";
-		md::transport::SPSCRingBuffer<int, 1024> rb;
-		const int TOTAL_INTEGER = 1'000'000;
-		// PRODUCDER LAMBDA
-		auto producer_task = [&rb, TOTAL_INTEGER]() {
-			for( int i = 0; i < TOTAL_INTEGER; ++i) {
-				// Spinning
-				while(!rb.try_push(i)) {}
+    {
+        std::cout << "=== Thread test ===\n";
+        md::transport::SPSCRingBuffer<int, 1024> rb;
+        constexpr int total_integers = 1'000'000;
 
-			}
-		};
+        auto producer_task = [&rb]() {
+            for (int i = 0; i < total_integers; ++i) {
+                while (!rb.try_push(i)) {
+                }
+            }
+        };
 
-		// CONSUMER LAMBDA
-		auto consumer_task = [&rb, TOTAL_INTEGER]() {
-			for( int expected_id = 0; expected_id < TOTAL_INTEGER; ++expected_id) {
+        auto consumer_task = [&rb]() {
+            for (int expected_id = 0; expected_id < total_integers; ++expected_id) {
+                int received_id = -1;
+                while (!rb.try_pop(received_id)) {
+                }
+                check(received_id == expected_id);
+            }
+        };
 
-				// Spinning
-				int received_id = -1;
-				while(!rb.try_pop(received_id)) {}
+        std::thread producer(producer_task);
+        std::thread consumer(consumer_task);
 
-				if (received_id != expected_id){
-					                std::cerr << "FAIL! Expected pizza " << expected_id 
-                          << " but got " << received_id << "\n";
-                std::abort();
-				}
+        producer.join();
+        consumer.join();
 
-			}
-		};
+        check(rb.empty());
+    }
 
-		std::thread producer(producer_task);
-		std::thread consumer(consumer_task);
+    {
+        std::cout << "=== Threaded Frame test ===\n";
+        using TestFrame = md::transport::Frame<1500>;
+        md::transport::SPSCRingBuffer<TestFrame, 1024> queue;
+        constexpr std::uint64_t total_frames = 10'000;
 
-		producer.join();
-		consumer.join();
+        auto producer_task = [&queue]() {
+            for (std::uint64_t id = 0; id < total_frames; ++id) {
+                while (!queue.try_write([id](TestFrame& frame) noexcept {
+                    frame.receive_timestamp_ns = id;
+                    frame.payload_size = static_cast<std::uint32_t>(
+                        (id % TestFrame::capacity) + 1
+                    );
+                    for (std::size_t i = 0; i < frame.payload_size; ++i) {
+                        frame.payload[i] = static_cast<std::byte>((id + i) & 0xFFU);
+                    }
+                })) {
+                    std::this_thread::yield();
+                }
+            }
+        };
 
-		assert(rb.empty());
-		std::cout << "=== end of Thread test ===\n";
-	}
+        auto consumer_task = [&queue]() {
+            for (std::uint64_t expected_id = 0; expected_id < total_frames; ++expected_id) {
+                bool consumed = false;
+                while (!consumed) {
+                    consumed = queue.try_consume([expected_id](const TestFrame& frame) {
+                        check(frame.receive_timestamp_ns == expected_id);
+                        const auto expected_size = static_cast<std::uint32_t>(
+                            (expected_id % TestFrame::capacity) + 1
+                        );
+                        check(frame.payload_size == expected_size);
+                        for (std::size_t i = 0; i < frame.payload_size; ++i) {
+                            const std::byte expected_byte = static_cast<std::byte>(
+                                (expected_id + i) & 0xFFU
+                            );
+                            check(frame.payload[i] == expected_byte);
+                        }
+                    });
 
-	{
-		std::cout << "=== Threaded Frame test ===\n";
+                    if (!consumed) {
+                        std::this_thread::yield();
+                    }
+                }
+            }
+        };
 
-		using TestFrame = md::transport::Frame<1500>;
+        std::thread producer(producer_task);
+        std::thread consumer(consumer_task);
 
-		// FIX: Queue stores Frame objects, not int.
-		md::transport::SPSCRingBuffer<TestFrame, 1024> queue;
+        producer.join();
+        consumer.join();
 
-		constexpr std::uint64_t TOTAL_FRAMES = 10'000;
+        check(queue.empty());
+        std::cout << "Transferred and verified " << total_frames << " frames\n";
+    }
 
-		auto producer_task = [&queue]() {
-			for (std::uint64_t id = 0; id < TOTAL_FRAMES; ++id) {
-
-				while (!queue.try_write([id](TestFrame& frame) noexcept {
-					frame.receive_timestamp_ns = id;
-
-					frame.payload_size = static_cast<std::uint32_t>(
-						(id % TestFrame::capacity) + 1
-					);
-
-					for (std::size_t i = 0; i < frame.payload_size; ++i) {
-						frame.payload[i] = static_cast<std::byte>(
-							(id + i) & 0xFFU
-						);
-					}
-				})) {
-					std::this_thread::yield();
-				}
-			}
-		};
-
-		auto consumer_task = [&queue]() {
-			for (std::uint64_t expected_id = 0; expected_id < TOTAL_FRAMES; ++expected_id) {
-				bool consumed = false;
-
-				while (!consumed) {
-					consumed = queue.try_consume( [expected_id](const TestFrame& frame) {
-						assert(frame.receive_timestamp_ns == expected_id);
-
-						const auto expected_size = static_cast<std::uint32_t>(
-							(expected_id % TestFrame::capacity) + 1
-						);
-
-						assert(frame.payload_size == expected_size);
-
-						for (std::size_t i = 0; i < frame.payload_size; ++i) {
-							const std::byte expected_byte = static_cast<std::byte>(
-								(expected_id + i) & 0xFFU
-							);
-
-							assert(frame.payload[i] == expected_byte);
-						}
-					});
-
-					if (!consumed) {
-						std::this_thread::yield();
-					}
-				}
-			}
-		};
-
-		std::thread producer(producer_task);
-		std::thread consumer(consumer_task);
-
-		producer.join();
-		consumer.join();
-
-		assert(queue.empty());
-
-		std::cout << "Transferred and verified " << TOTAL_FRAMES << " frames\n";
-
-		std::cout << "=== end of Threaded Frame test ===\n";
-	}
+    std::cout << "All SPSC Ring Buffer tests passed!\n";
+    return 0;
 }
-
-// g++ -std=c++17 -Wall -Wextra -pedantic -pthread main.cpp -o test_ringbuffer
-
-/*
-	-fsanitize=thread: The main switch. It tells the compiler to inject monitoring code into every memory access and thread operation.
-	-g: Generates debug information. If TSan finds a bug, this flag allows it to tell you the exact file and line number where the bug happened.
-	-fno-omit-frame-pointer: Forces the compiler to keep track of the "call stack." If a bug happens deep inside a function, TSan will print the exact path of functions that led to the crash.
-
-	g++ -std=c++17 -pthread -g -fno-omit-frame-pointer -fsanitize=thread test_ringbuffer.cpp -o test_ringbuffer_tsan
-*/

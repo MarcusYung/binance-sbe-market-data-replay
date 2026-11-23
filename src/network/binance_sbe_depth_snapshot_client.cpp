@@ -25,54 +25,34 @@ BinanceDepthSnapshotClient::BinanceDepthSnapshotClient(
     host_(std::move(host)), port_(std::move(port)), timeout_(timeout) {}
 
 RawSnapshotResponse BinanceDepthSnapshotClient::fetch(const std::string& symbol, int limit){
-    asio::io_context ioc;
     ssl::context ctx(ssl::context::tls_client);
     ctx.set_default_verify_paths();
     ctx.set_verify_mode(ssl::verify_peer);
 
-    asio::ip::tcp::resolver resolver(ioc);
-    beast::ssl_stream<beast::tcp_stream> stream(ioc, ctx);
+    asio::ip::tcp::resolver resolver(ioc_);
+    beast::ssl_stream<beast::tcp_stream> stream(ioc_, ctx);
 
     // Binance depth endpoint
     std::string target = "/api/v3/depth?symbol=" + symbol + "&limit=" + std::to_string(limit);
 
-    struct activeIocGuard {
-        std::mutex& m;
-        asio::io_context*& ptr;
-        ~activeIocGuard(){ 
-            std::lock_guard<std::mutex> lock(m);
-            ptr = nullptr;
-        }
-    };
-
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        if (cancelled_) {
-            return {SnapshotFetchStatus::ConnectFailure, {}};
-        }
-        active_ioc_ = &ioc;
-    }
-
-    activeIocGuard guard{mutex_, active_ioc_};
-
-    // Checks cancelled_ and restarts ioc before launching an async operation
+    // Checks cancelled_ and restarts ioc_ before launching an async operation
     auto prepare_step = [&]() -> bool {
         std::lock_guard<std::mutex> lock(mutex_);
         if (cancelled_) {
             return false;
         }
-        ioc.restart();
+        ioc_.restart();
         return true;
     };
 
-    // Runs ioc for at most timeout_; cancels pending operations if timed out or stopped
+    // Runs ioc_ for at most timeout_; cancels pending operations if timed out or stopped
     auto run_step = [&](bool& completed) -> bool {
-        ioc.run_for(timeout_);
+        ioc_.run_for(timeout_);
         if (!completed) {
             resolver.cancel();
             beast::get_lowest_layer(stream).close();
-            ioc.restart();
-            ioc.run_for(std::chrono::milliseconds(50));
+            ioc_.restart();
+            ioc_.run_for(std::chrono::milliseconds(50));
             return false;
         }
         std::lock_guard<std::mutex> lock(mutex_);
@@ -207,9 +187,7 @@ RawSnapshotResponse BinanceDepthSnapshotClient::fetch(const std::string& symbol,
 void BinanceDepthSnapshotClient::cancel() noexcept {
     std::lock_guard<std::mutex> lock(mutex_);
     cancelled_ = true;
-    if (active_ioc_ != nullptr) {
-        active_ioc_->stop();
-    }
+    ioc_.stop();
 }
 
 } // namespace md::network
