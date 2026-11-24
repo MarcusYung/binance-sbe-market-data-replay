@@ -5,7 +5,7 @@
 #include <cstdint>
 #include <mutex>
 #include <chrono>
-#include <boost/asio/io_context.hpp>
+#include <memory>
 
 namespace md::network {
 
@@ -34,6 +34,8 @@ enum class SnapshotFetchStatus {
     UnexpectedContentType,
     EmptyResponse,
     DecodeFailure
+    TimedOut,
+    Cancelled
 };
 
 constexpr const char* to_string(SnapshotFetchStatus status) noexcept {
@@ -48,6 +50,8 @@ constexpr const char* to_string(SnapshotFetchStatus status) noexcept {
         case SnapshotFetchStatus::UnexpectedContentType: return "UnexpectedContentType";
         case SnapshotFetchStatus::EmptyResponse:         return "EmptyResponse";
         case SnapshotFetchStatus::DecodeFailure:         return "DecodeFailure";
+        case SnapshotFetchStatus::TimedOut               return "TimedOut";
+        case SnapshotFetchStatus::Cancelled              return "Cancelled";
         default:                                         return "UnknownFailure";
     }
 }
@@ -63,8 +67,11 @@ public:
     BinanceDepthSnapshotClient(
         std::string host, 
         std::string port, 
-        std::chrono::milliseconds timeout = std::chrono::seconds(10)
+        std::chrono::milliseconds timeout = std::chrono::seconds(10),
+        std::string ca_cert_pem = {}
     );
+
+    ~BinanceDepthSnapshotClient();
 
     BinanceDepthSnapshotClient(const BinanceDepthSnapshotClient&) = delete;
     BinanceDepthSnapshotClient& operator=(const BinanceDepthSnapshotClient&) = delete;
@@ -73,12 +80,16 @@ public:
     void cancel() noexcept;
 
 private:
+    class FetchOperation;
+
     std::string host_;
     std::string port_;
+    std::chrono::milliseconds timeout_;
+    std::string ca_cert_pem;
+    
     std::mutex mutex_;
     bool cancelled_ = false;
-    std::chrono::milliseconds timeout_;
-    boost::asio::io_context ioc_;
+    std::weak_ptr<FetchOperation> active_op_;
 };
 
 } // namespace md::network
