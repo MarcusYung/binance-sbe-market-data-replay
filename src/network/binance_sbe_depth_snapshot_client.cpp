@@ -154,14 +154,14 @@ private:
             std::to_string(spot_sbe::DepthResponse::sbeSchemaVersion());
 
         req_.set("Accept", "application/sbe");
-        req_._set("X-MBX-SBE", sbe_schema_header);
+        req_.set("X-MBX-SBE", sbe_schema_header);
         req_.set(http::field::connection, "close");
 
         http::async_write(
             stream_,
             req,
-            [self = shared_from_this()] (error_code, std::size_t bytes_transferred) {
-                self->on_write(error_code, bytes_transferred);
+            [self = shared_from_this()] (ec, std::size_t bytes_transferred) {
+                self->on_write(ec, bytes_transferred);
             }
         );
     }
@@ -184,11 +184,54 @@ private:
         );
     }
 
-    void on_read(const boost::system::error_code& ec, std::size_t) {}
+    void on_read(const boost::system::error_code& ec, std::size_t) {
+        if (terminal_) return;
 
-    void on_shutdown(const boost::system::error_code&) {}
+        if (ec) {
+            finish_failure(SnapshotFetchStatus::ReadFailure);
+            return;
+        }
+
+        if (res_.result() != http::status::ok) {
+            std::cerr << "HTTP Bad Status: " << res_.result_int() << '\n';
+            finish_failure(SnapshotFetchStatus::HttpFailure);
+            return;
+        }
+
+        const auto it = res_.find(http::field::content_type);
+        if (it == res_.end() || !it->value().starts_with("application/sbe")) {
+            finish_failure(SnapshotFetchStatus::UnexpectedContentType);
+            return;
+        }
+
+        if (res_.body().empty()) {
+            finish_failure(SnapshotFetchStatus::EmptyResponse);
+            return;
+        }
+
+        // Convert unsigned char back to uint8_t safely
+        std::vector<std::uint8_t> payload(res.body().begin(), res.body().end());
+
+        result_.status  = SnapshotFetchStatus::Success;
+        result_.payload = payload;
+        terminal_ = true;
+
+        stream_.async_shutdown(
+            [self = shared_from_this()] (const boost::system::error_code& ec) {
+                self.on_shutdown(ec);
+            }
+        );
+
+    }
+
+    void on_shutdown(const boost::system::error_code&) {
+        deadline_timer_.cancel();
+    }
     
-    void finish_failure(SnapshotFetchStatus status) {}
+    // Records TimedOut/Cancelled if not already terminal, and aborts active I/O
+    void finish_failure(SnapshotFetchStatus status) {
+        
+    }
 
     void finish_with_abort(SnapshotFetchStatus status) {}
 
