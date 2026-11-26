@@ -33,7 +33,7 @@ enum class SnapshotFetchStatus {
     HttpFailure,       
     UnexpectedContentType,
     EmptyResponse,
-    DecodeFailure
+    DecodeFailure,
     TimedOut,
     Cancelled
 };
@@ -50,8 +50,8 @@ constexpr const char* to_string(SnapshotFetchStatus status) noexcept {
         case SnapshotFetchStatus::UnexpectedContentType: return "UnexpectedContentType";
         case SnapshotFetchStatus::EmptyResponse:         return "EmptyResponse";
         case SnapshotFetchStatus::DecodeFailure:         return "DecodeFailure";
-        case SnapshotFetchStatus::TimedOut               return "TimedOut";
-        case SnapshotFetchStatus::Cancelled              return "Cancelled";
+        case SnapshotFetchStatus::TimedOut:              return "TimedOut";
+        case SnapshotFetchStatus::Cancelled:             return "Cancelled";
         default:                                         return "UnknownFailure";
     }
 }
@@ -85,7 +85,7 @@ private:
     std::string host_;
     std::string port_;
     std::chrono::milliseconds timeout_;
-    std::string ca_cert_pem;
+    std::string ca_cert_pem_;
     
     std::mutex mutex_;
     bool cancelled_ = false;

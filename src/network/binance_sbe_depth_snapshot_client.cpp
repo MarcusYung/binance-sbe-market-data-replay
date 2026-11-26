@@ -2,6 +2,8 @@
 #include <chrono>
 #include <openssl/tls1.h>
 #include <utility>  
+#include <memory>
+#include <stdexcept>
 
 #include <boost/asio.hpp>
 #include <boost/asio/ssl.hpp>
@@ -36,21 +38,19 @@ public:
           target_(std::move(target)),
           timeout_(timeout),
           ca_cert_pem_(std::move(ca_cert_pem)),
+          tls_init_failed_(false),
           ioc_(),
-          ctx_(ssl::context::tls_client),
+          ctx_(make_ssl_context(ca_cert_pem_, tls_init_failed_)),
           deadline_timer_(ioc_),
           resolver_(ioc_),
           stream_(ioc_, ctx_)
-    {
-        if(ca_cert_pem_.empty()) {
-            ctx_.add_certificate_authority(boost::asio::buffer(ca_cert_pem));
-        } else {
-            ctx.set_default_verify_paths();
-        }
-    }
+    {}
 
+    // Drives the fetch operation to completion on the calling thread
     RawSnapshotResponse run() {
-        start();
+        asio::post(ioc_, [self = shared_from_this()]() {
+            self->start();
+        });
         ioc_.run();
         return std::move(result_);
     }
@@ -62,11 +62,49 @@ public:
             asio::post(ioc_.get_executor(), [self = std::move(self)]() {
                 self->on_cancel();
             });
-        } catch (...) {}
+        } catch (...) {
+            // Keep noexcept guarantee if posting fails under memory pressure
+        }
     }
 
 private:
+
+    static ssl::context make_ssl_context(
+        const std::string& ca_cert_pem,
+        bool& init_failed
+    ) {
+        ssl::context ctx(ssl::context::tls_client);
+        boost::system::error_code ec;
+
+        if (!ca_cert_pem.empty()) {
+            ctx.add_certificate_authority(asio::buffer(ca_cert_pem), ec);
+        } else {
+            ctx.set_default_verify_paths(ec);
+        }
+
+        if (!ec) {
+            ctx.set_verify_mode(ssl::verify_peer, ec);
+        }
+
+        if (ec) {
+            init_failed = true;
+        }
+
+        return ctx;
+    }
+
+    // Arms the whole-fetch deadline and starts DNS resolution
     void start() {
+
+        if (terminal_) {
+            return;
+        }
+
+        if (tls_init_failed_) {
+            finish_failure(SnapshotFetchStatus::TlsFailure);
+            return;
+        }
+
         deadline_timer_.expires_after(timeout_);
         deadline_timer_.async_wait(
             [self = shared_from_this()](const auto& ec) {
@@ -83,11 +121,20 @@ private:
         );
     }
 
+    // Handles whole-fetch deadline expiration
     void on_timeout(const boost::system::error_code& ec) {
-        deadline_timer_.cancel();
+        if (ec) {
+            return;
+        }
+        finish_with_abort(SnapshotFetchStatus::TimedOut);
+    }
+
+    // Handles client cancellation on the fetch executor
+    void on_cancel() {
         finish_with_abort(SnapshotFetchStatus::Cancelled);
     }
 
+    // Handles async DNS resolution and starts TCP connect
     void on_resolve(
         const boost::system::error_code& ec,
         asio::ip::tcp::resolver::results_type results
@@ -99,17 +146,18 @@ private:
             return;
         }
 
-
-        asio::async_connect(
-            stream_.lowest_layer(),
+        beast::get_lowest_layer(stream_).async_connect(
             results,
-            [self = shared_from_this()] (const auto& ec,const auto& endpoint) {
-                self->on_connect(ec, endpoint);
+            [self = shared_from_this()] (
+                const auto& connect_ec, 
+                const asio::ip::tcp::resolver::results_type::endpoint_type& endpoint
+            ) {
+                self->on_connect(connect_ec, endpoint);
             }
         );
-        
     }
 
+    // Handles async TCP connect, configures SNI/hostname verification, and starts TLS handshake
     void on_connect(
         const boost::system::error_code& ec,
         const asio::ip::tcp::resolver::results_type::endpoint_type&
@@ -121,23 +169,27 @@ private:
             return;
         }
 
-        if (!SSL_set_tlsext_host_name(stream.native_handle(), host_.c_str())) {
+        if (!SSL_set_tlsext_host_name(stream_.native_handle(), host_.c_str())) {
             finish_failure(SnapshotFetchStatus::TlsFailure);
+            return;
         }
 
         stream_.set_verify_callback(ssl::host_name_verification(host_));
 
         stream_.async_handshake(
             asio::ssl::stream_base::client,
-            [self = shared_from_this()] (const auto& ec) {
-                self->on_handshake(ec);
+            [self = shared_from_this()] (const boost::system::error_code& hs_ec) {
+                self->on_handshake(hs_ec);
             }
         );
     }
 
+    // Handles async TLS handshake and sends the HTTP GET request
     void on_handshake(const boost::system::error_code& ec){
-        if (terminal_) return;
-        
+        if (terminal_) {
+            return;
+        }
+
         if (ec) {
             finish_failure(SnapshotFetchStatus::TlsFailure);
             return;
@@ -159,13 +211,17 @@ private:
 
         http::async_write(
             stream_,
-            req,
-            [self = shared_from_this()] (ec, std::size_t bytes_transferred) {
-                self->on_write(ec, bytes_transferred);
+            req_,
+            [self = shared_from_this()] (
+                const boost::system::error_code& write_ec, 
+                std::size_t bytes_transferred
+            ) {
+                self->on_write(write_ec, bytes_transferred);
             }
         );
     }
 
+    // Handles async HTTP write completion and starts reading the HTTP response
     void on_write(const boost::system::error_code& ec, std::size_t) {
         if (terminal_) return;
 
@@ -178,12 +234,13 @@ private:
             stream_,
             buffer_,
             res_,
-            [self = shared_from_this()](const auto& ec, std::size_t bytes_transferred) {
-                self->on_read(ec, bytes_transferred);
+            [self = shared_from_this()](const auto& read_ec, std::size_t bytes_transferred) {
+                self->on_read(read_ec, bytes_transferred);
             }
         );
     }
 
+    // Validates the HTTP response, commits Success, and performs bounded TLS shutdown
     void on_read(const boost::system::error_code& ec, std::size_t) {
         if (terminal_) return;
 
@@ -209,37 +266,52 @@ private:
             return;
         }
 
-        // Convert unsigned char back to uint8_t safely
-        std::vector<std::uint8_t> payload(res.body().begin(), res.body().end());
-
-        result_.status  = SnapshotFetchStatus::Success;
-        result_.payload = payload;
+        // Commit Success before TLS shutdown so shutdown errors or timeouts cannot overwrite it
+        result_.status = SnapshotFetchStatus::Success;
+        result_.payload.assign(res_.body().begin(), res_.body().end());
         terminal_ = true;
 
         stream_.async_shutdown(
-            [self = shared_from_this()] (const boost::system::error_code& ec) {
-                self.on_shutdown(ec);
+            [self = shared_from_this()] (const boost::system::error_code& shutdown_ec) {
+                self->on_shutdown(shutdown_ec);
             }
         );
 
     }
 
+    // Final timer and socket cleanup
     void on_shutdown(const boost::system::error_code&) {
         deadline_timer_.cancel();
+        beast::get_lowest_layer(stream_).close();
     }
     
-    // Records TimedOut/Cancelled if not already terminal, and aborts active I/O
+    // Records first failure on a stage callback and cancels the deadline timer
     void finish_failure(SnapshotFetchStatus status) {
-        
+        if (!terminal_) {
+            terminal_ = true;
+            result_.status = status;
+        }
+        deadline_timer_.cancel();
+        beast::get_lowest_layer(stream_).close();
     }
 
-    void finish_with_abort(SnapshotFetchStatus status) {}
+    // Records TimedOut/Cancelled if not already terminal, and aborts active I/O
+    void finish_with_abort(SnapshotFetchStatus status) {
+        if (!terminal_) {
+            terminal_      = true;
+            result_.status = status;
+        }
+        deadline_timer_.cancel();
+        resolver_.cancel();
+        beast::get_lowest_layer(stream_).close();
+    }
 
     std::string host_;
     std::string port_;
     std::string target_;
     std::chrono::milliseconds timeout_;
     std::string ca_cert_pem_;
+    bool tls_init_failed_ = false;
 
     asio::io_context ioc_;
     ssl::context ctx_;
@@ -255,174 +327,68 @@ private:
     RawSnapshotResponse result_{SnapshotFetchStatus::ReadFailure, {}};
 };
 
+BinanceDepthSnapshotClient::~BinanceDepthSnapshotClient() = default;
+
 BinanceDepthSnapshotClient::BinanceDepthSnapshotClient(
-    std::string host, std::string port, std::chrono::milliseconds timeout): 
-    host_(std::move(host)), port_(std::move(port)), timeout_(timeout) {}
+    std::string host, 
+    std::string port, 
+    std::chrono::milliseconds timeout,
+    std::string ca_cert_pem
+)
+    : host_(std::move(host)), 
+      port_(std::move(port)), 
+      timeout_(timeout),
+      ca_cert_pem_(std::move(ca_cert_pem)) {}
 
 RawSnapshotResponse BinanceDepthSnapshotClient::fetch(const std::string& symbol, int limit){
-    ssl::context ctx(ssl::context::tls_client);
-    ctx.set_default_verify_paths();
-    ctx.set_verify_mode(ssl::verify_peer);
-
-    asio::ip::tcp::resolver resolver(ioc_);
-    beast::ssl_stream<beast::tcp_stream> stream(ioc_, ctx);
-
+    
     // Binance depth endpoint
     std::string target = "/api/v3/depth?symbol=" + symbol + "&limit=" + std::to_string(limit);
 
-    // Checks cancelled_ and restarts ioc_ before launching an async operation
-    auto prepare_step = [&]() -> bool {
-        std::lock_guard<std::mutex> lock(mutex_);
-        if (cancelled_) {
-            return false;
-        }
-        ioc_.restart();
-        return true;
-    };
-
-    // Runs ioc_ for at most timeout_; cancels pending operations if timed out or stopped
-    auto run_step = [&](bool& completed) -> bool {
-        ioc_.run_for(timeout_);
-        if (!completed) {
-            resolver.cancel();
-            beast::get_lowest_layer(stream).close();
-            ioc_.restart();
-            ioc_.run_for(std::chrono::milliseconds(50));
-            return false;
-        }
-        std::lock_guard<std::mutex> lock(mutex_);
-        return !cancelled_;
-    };
-
-    // Async DNS Resolve
-    boost::system::error_code ec;
-    asio::ip::tcp::resolver::results_type dns_results;
-    bool done = false;
-
-    if (!prepare_step()) return {SnapshotFetchStatus::ResolveFailure, {}};
-    resolver.async_resolve(
-        host_,
-        port_,
-        [&] (const boost::system::error_code& res_ec,
-            asio::ip::tcp::resolver::results_type results) {
-                ec = res_ec;
-                dns_results = std::move(results);
-                done = true;
-            }
-    );
-    if (!run_step(done) || ec) return {SnapshotFetchStatus::ResolveFailure, {}};
-
-    // Async TCP Connect
-    if (!prepare_step()) return {SnapshotFetchStatus::ConnectFailure, {}};
-    done = false;
-
-    beast::get_lowest_layer(stream).async_connect(
-        dns_results, 
-        [&](const boost::system::error_code& conn_ec, 
-            const asio::ip::tcp::resolver::results_type::endpoint_type&){
-                ec = conn_ec;
-                done = true;
-            });
-    if (!run_step(done) || ec) return {SnapshotFetchStatus::ConnectFailure, {}};
-
-    // SNI and hostname verification
-    if (!SSL_set_tlsext_host_name(stream.native_handle(), host_.c_str())) {
-        return {SnapshotFetchStatus::TlsFailure, {}};
-    }
-    stream.set_verify_callback(ssl::host_name_verification(host_));
-
-    // Async TLS Handshake
-    if (!prepare_step()) return {SnapshotFetchStatus::TlsFailure, {}};
-    done = false;
-
-    stream.async_handshake(
-        ssl::stream_base::client,
-        [&](const boost::system::error_code& hs_ec) {
-            ec   = hs_ec;
-            done = true;
-        });
-    if (!run_step(done) || ec) return {SnapshotFetchStatus::TlsFailure, {}};
-
-    // Build HTTP GET request before http::async_write
-    http::request<http::empty_body> req{http::verb::get, target, 11};
-    req.set(http::field::host, host_);
-    req.set(http::field::user_agent, "MD_Client");
-
-    const std::string sbe_schema_header = std::to_string(spot_sbe::DepthResponse::sbeSchemaId()) + ":" + std::to_string(spot_sbe::DepthResponse::sbeSchemaVersion());
-
-    req.set("Accept", "application/sbe");
-    req.set("X-MBX-SBE", sbe_schema_header);
-
-    // Async HTTP Write
-    if (!prepare_step()) return {SnapshotFetchStatus::WriteFailure, {}};
-    done = false;
-
-    http::async_write(
-        stream,
-        req,
-        [&](const boost::system::error_code& write_ec,
-            std::size_t) {
-                ec   = write_ec;
-                done = true;
-            }
-    );
-
-    if (!run_step(done) || ec) return {SnapshotFetchStatus::WriteFailure, {}};
-
-    // buffer and res for http::async_read
-    beast::flat_buffer buffer;
-    http::response<http::vector_body<unsigned char>> res;
-
-    // Async HTTP Read
-    if (!prepare_step()) return {SnapshotFetchStatus::ReadFailure, {}};
-    done = false;
-
-    http::async_read(
-        stream,
-        buffer,
-        res,
-        [&](const boost::system::error_code& read_ec,
-            std::size_t) {
-                ec   = read_ec;
-                done = true; 
-            }
-    );
-
-    if (!run_step(done) || ec) return {SnapshotFetchStatus::ReadFailure, {}};
+    std::shared_ptr<FetchOperation> op;
     
-    if (res.result() != http::status::ok) {
-        std::cerr << "HTTP Bad Status: " << res.result_int() << '\n';
-        return {SnapshotFetchStatus::HttpFailure, {}};
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+
+        if (cancelled_) {
+            return {SnapshotFetchStatus::Cancelled, {}};
+        }
+
+        // keeps track of one active_op_ at a time
+        if (!active_op_.expired()) {
+            throw std::logic_error("Concurrent fetch() is not supported on BinanceDepthSnapshotClient");
+        }
+
+        op = std::make_shared<FetchOperation>(host_, port_, std::move(target), timeout_, ca_cert_pem_);
+        active_op_ = op;
     }
 
-    const auto it = res.find(http::field::content_type);
-    if (it == res.end() || !it->value().starts_with("application/sbe")) {
-        return {SnapshotFetchStatus::UnexpectedContentType, {}};
-    }
+    struct ActiveOpGuard {
+        std::mutex& mutex;
+        std::weak_ptr<FetchOperation>& active_op;
+        ~ActiveOpGuard() {
+            std::lock_guard<std::mutex> lock(mutex);
+            active_op.reset();
+        }
+    };
+    
+    ActiveOpGuard guard{mutex_, active_op_};
 
-    if (res.body().empty()) {
-        return {SnapshotFetchStatus::EmptyResponse, {}};
-    }
-
-    // Bounded Async TLS shutdone
-    if (prepare_step()) {
-        done = false;
-        stream.async_shutdown([&] (const boost::system::error_code& shut_ec) {
-            ec   = shut_ec;
-            done = true;
-        });
-        run_step(done);
-    }
-
-    // Convert unsigned char back to uint8_t safely
-    std::vector<std::uint8_t> payload(res.body().begin(), res.body().end());
-    return {SnapshotFetchStatus::Success, std::move(payload)};
+    return op->run();
 }
 
 void BinanceDepthSnapshotClient::cancel() noexcept {
-    std::lock_guard<std::mutex> lock(mutex_);
-    cancelled_ = true;
-    ioc_.stop();
+    std::shared_ptr<FetchOperation> op;
+
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        cancelled_ = true;
+        op = active_op_.lock(); // promotes weak_ptr to shared_ptr
+    }
+
+    if (op) {
+        op->request_cancel();
+    }
 }
 
 } // namespace md::network
