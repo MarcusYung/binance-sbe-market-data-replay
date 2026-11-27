@@ -4,6 +4,7 @@
 #include <utility>  
 #include <memory>
 #include <stdexcept>
+#include <exception>
 
 #include <boost/asio.hpp>
 #include <boost/asio/ssl.hpp>
@@ -51,16 +52,36 @@ public:
         asio::post(ioc_, [self = shared_from_this()]() {
             self->start();
         });
-        ioc_.run();
+
+        std::exception_ptr first_exception;
+        
+        // Drain all handlers. Keep only the first exception; ignore any that cleanup throws.
+        while(true) {
+            try{
+                ioc_.run();
+                break;
+            } catch (...) {
+                if (!first_error) {
+                    first_error = std::current_exception();
+                    terminal_   = true;
+                    abort_pending_io();
+                }
+            }
+        }
+
+        if (first_error)
+            std::rethrow_exception(first_error);
+
         return std::move(result_);
     }
 
     // Thread-safe cancellation entry point invoked by client::cancel()
     void request_cancel() noexcept {
         try{
-            auto self = shared_from_this();
-            asio::post(ioc_.get_executor(), [self = std::move(self)]() {
-                self->on_cancel();
+            asio::post(ioc_.get_executor(), [weak_self = weak_from_this()]() {
+                if (auto self = weak_self.lock()) {
+                    self->on_cancel();
+                }
             });
         } catch (...) {
             // Keep noexcept guarantee if posting fails under memory pressure
@@ -296,14 +317,22 @@ private:
     }
 
     // Records TimedOut/Cancelled if not already terminal, and aborts active I/O
-    void finish_with_abort(SnapshotFetchStatus status) {
+    void finish_with_abort(SnapshotFetchStatus status) noexcept {
         if (!terminal_) {
             terminal_      = true;
             result_.status = status;
         }
+        abort_pending_io();
+    }
+
+    void abort_pending_io() noexcept {
+        try{
         deadline_timer_.cancel();
         resolver_.cancel();
         beast::get_lowest_layer(stream_).close();
+        } catch (...) {
+            // Best-effort cleanup: nothing useful to do on failure
+        }
     }
 
     std::string host_;

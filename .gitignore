@@ -3,3 +3,4 @@ build/
 *.dat
 repomix-output.xml
 build-release
+build-asan

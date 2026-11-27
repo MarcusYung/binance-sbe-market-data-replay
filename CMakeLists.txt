@@ -367,4 +367,24 @@ if(BUILD_TESTING)
         COMMAND snapshot_mailbox_test
     )
 
+    # Depth snapshot client local HTTPS regression test
+    add_executable(
+        depth_snapshot_client_test
+        tests/depth_snapshot_client_test.cpp
+    )
+
+    target_link_libraries(
+        depth_snapshot_client_test
+        PRIVATE
+            md::network
+            md_project_warnings
+            OpenSSL::SSL
+            OpenSSL::Crypto
+            Threads::Threads
+    )
+
+    add_test(
+        NAME depth_snapshot_client_test
+        COMMAND depth_snapshot_client_test
+    )
 endif()
