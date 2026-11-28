@@ -3,9 +3,11 @@
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <fstream>
 #include <iostream>
 #include <memory>
 #include <mutex>
+#include <sstream>
 #include <string>
 #include <thread>
 #include <utility>
@@ -16,14 +18,6 @@
 #include <boost/beast/core.hpp>
 #include <boost/beast/http.hpp>
 #include <boost/beast/ssl.hpp>
-
-#include <openssl/asn1.h>
-#include <openssl/bio.h>
-#include <openssl/evp.h>
-#include <openssl/obj_mac.h>
-#include <openssl/pem.h>
-#include <openssl/x509.h>
-#include <openssl/x509v3.h>
 
 #include "md/network/binance_sbe_depth_snapshot_client.hpp"
 #include "test_utils.hpp"
@@ -45,79 +39,19 @@ struct TlsMaterial {
     std::string key_pem;
 };
 
-// Generates a self-signed X.509 v3 certificate valid for localhost in memory
-TlsMaterial generate_localhost_tls_material() {
-    using EvpPkeyCtxPtr = std::unique_ptr<EVP_PKEY_CTX, decltype(&EVP_PKEY_CTX_free)>;
-    using EvpPkeyPtr    = std::unique_ptr<EVP_PKEY, decltype(&EVP_PKEY_free)>;
-    using X509Ptr       = std::unique_ptr<X509, decltype(&X509_free)>;
-    using X509ExtPtr    = std::unique_ptr<X509_EXTENSION, decltype(&X509_EXTENSION_free)>;
-    using BioPtr        = std::unique_ptr<BIO, decltype(&BIO_free_all)>;
+std::string read_text_file(const std::string& path) {
+    std::ifstream in(path, std::ios::binary);
+    check(in.is_open());
+    std::ostringstream ss;
+    ss << in.rdbuf();
+    return ss.str();
+}
 
-    EvpPkeyCtxPtr pctx(EVP_PKEY_CTX_new_id(EVP_PKEY_EC, nullptr), &EVP_PKEY_CTX_free);
-    check(pctx != nullptr);
-    check(EVP_PKEY_keygen_init(pctx.get()) == 1);
-    check(EVP_PKEY_CTX_set_ec_paramgen_curve_nid(pctx.get(), NID_X9_62_prime256v1) == 1);
-
-    EVP_PKEY* raw_pkey = nullptr;
-    check(EVP_PKEY_keygen(pctx.get(), &raw_pkey) == 1);
-    EvpPkeyPtr pkey(raw_pkey, &EVP_PKEY_free);
-
-    X509Ptr cert(X509_new(), &X509_free);
-    check(cert != nullptr);
-    check(X509_set_version(cert.get(), 2) == 1);
-    check(ASN1_INTEGER_set(X509_get_serialNumber(cert.get()), 1) == 1);
-    check(X509_gmtime_adj(X509_getm_notBefore(cert.get()), -60) != nullptr);
-    check(X509_gmtime_adj(X509_getm_notAfter(cert.get()), 3600) != nullptr);
-    check(X509_set_pubkey(cert.get(), pkey.get()) == 1);
-
-    X509_NAME* subject = X509_get_subject_name(cert.get());
-    check(subject != nullptr);
-    const auto* cn = reinterpret_cast<const unsigned char*>("localhost");
-    check(X509_NAME_add_entry_by_txt(subject, "CN", MBSTRING_ASC, cn, -1, -1, 0) == 1);
-    check(X509_set_issuer_name(cert.get(), subject) == 1);
-
-    X509V3_CTX v3ctx{};
-    X509V3_set_ctx_nodb(&v3ctx);
-    X509V3_set_ctx(&v3ctx, cert.get(), cert.get(), nullptr, nullptr, 0);
-
-    auto add_extension = [&](int nid, const char* value) {
-        std::string mutable_val(value);
-        X509ExtPtr ext(
-            X509V3_EXT_conf_nid(nullptr, &v3ctx, nid, mutable_val.data()),
-            &X509_EXTENSION_free
-        );
-        check(ext != nullptr);
-        check(X509_add_ext(cert.get(), ext.get(), -1) == 1);
-    };
-
-    add_extension(NID_basic_constraints, "critical,CA:TRUE");
-    add_extension(NID_key_usage, "critical,digitalSignature,keyCertSign");
-    add_extension(NID_ext_key_usage, "serverAuth");
-    add_extension(NID_subject_alt_name, "DNS:localhost,IP:127.0.0.1");
-
-    check(X509_sign(cert.get(), pkey.get(), EVP_sha256()) > 0);
-
-    BioPtr cert_bio(BIO_new(BIO_s_mem()), &BIO_free_all);
-    check(cert_bio != nullptr);
-    check(PEM_write_bio_X509(cert_bio.get(), cert.get()) == 1);
-
-    char* cert_data = nullptr;
-    const long cert_len = BIO_get_mem_data(cert_bio.get(), &cert_data);
-    check(cert_len > 0 && cert_data != nullptr);
-
-    BioPtr key_bio(BIO_new(BIO_s_mem()), &BIO_free_all);
-    check(key_bio != nullptr);
-    check(PEM_write_bio_PrivateKey(
-              key_bio.get(), pkey.get(), nullptr, nullptr, 0, nullptr, nullptr
-          ) == 1);
-
-    char* key_data = nullptr;
-    const long key_len = BIO_get_mem_data(key_bio.get(), &key_data);
-    check(key_len > 0 && key_data != nullptr);
-
+TlsMaterial load_test_tls_material() {
+    const std::string cert_dir = MD_TEST_CERT_DIR;
     return {
-        std::string(cert_data, static_cast<std::size_t>(cert_len)),
-        std::string(key_data, static_cast<std::size_t>(key_len))
+        read_text_file(cert_dir + "/localhost.crt"),
+        read_text_file(cert_dir + "/localhost.key")
     };
 }
 
@@ -257,7 +191,6 @@ private:
             owner_.record_http_request();
 
             if (behavior_ == ConnectionBehavior::WithholdResponse) {
-                // Keep the connection open without writing a response until the peer closes
                 wait_for_peer_close();
                 return;
             }
@@ -379,7 +312,7 @@ void test_timeout_then_retry_same_client(const TlsMaterial& tls) {
     BinanceDepthSnapshotClient client(
         "localhost",
         fixture.port_string(),
-        std::chrono::milliseconds(250),
+        std::chrono::milliseconds(400),
         tls.cert_pem
     );
 
@@ -425,24 +358,23 @@ void test_cancel_from_other_thread_and_post_cancel_fetch(const TlsMaterial& tls)
     );
 
     RawSnapshotResponse first{};
-    std::chrono::milliseconds::rep fetch_ms = 0;
 
     std::thread fetch_thread([&]() {
-        const auto start = std::chrono::steady_clock::now();
         first = client.fetch("BTCUSDT", 100);
-        fetch_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-            std::chrono::steady_clock::now() - start
-        ).count();
     });
 
     const bool got_get = fixture.wait_for_http_requests(1, std::chrono::seconds(3));
     check(got_get);
 
+    const auto cancel_start = std::chrono::steady_clock::now();
     client.cancel();
     fetch_thread.join();
+    const auto cancel_to_join_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - cancel_start
+    ).count();
 
     std::cout << "[cancel-and-sticky]  fetch 1: status=" << md::network::to_string(first.status)
-              << ", elapsed=" << fetch_ms << " ms\n";
+              << ", cancel_to_join=" << cancel_to_join_ms << " ms\n";
 
     check(first.status == SnapshotFetchStatus::Cancelled);
     check(first.payload.empty());
@@ -461,13 +393,75 @@ void test_cancel_from_other_thread_and_post_cancel_fetch(const TlsMaterial& tls)
     check(fixture.http_requests_received() == 1);
 }
 
+void test_completion_vs_cancel_race(const TlsMaterial& tls) {
+    const std::vector<std::uint8_t> expected_payload = {
+        0xDE, 0xAD, 0xBE, 0xEF, 0x01, 0x02, 0x03, 0x04
+    };
+
+    LocalHttpsFixture fixture(tls, {}, expected_payload);
+
+    constexpr int iterations = 40;
+    int success_count   = 0;
+    int cancelled_count = 0;
+
+    const auto race_start = std::chrono::steady_clock::now();
+
+    for (int i = 0; i < iterations; ++i) {
+        BinanceDepthSnapshotClient client(
+            "localhost",
+            fixture.port_string(),
+            std::chrono::seconds(5),
+            tls.cert_pem
+        );
+
+        RawSnapshotResponse inflight{};
+        std::thread fetch_thread([&]() {
+            inflight = client.fetch("BTCUSDT", 100);
+        });
+
+        // Vary cancellation timing so both Success and Cancelled outcomes are exercised
+        const int delay_us = (i % 5) * 500;
+        if (delay_us > 0) {
+            std::this_thread::sleep_for(std::chrono::microseconds(delay_us));
+        } else {
+            std::this_thread::yield();
+        }
+
+        client.cancel();
+        fetch_thread.join();
+
+        if (inflight.status == SnapshotFetchStatus::Success) {
+            check(inflight.payload == expected_payload);
+            ++success_count;
+        } else {
+            check(inflight.status == SnapshotFetchStatus::Cancelled);
+            check(inflight.payload.empty());
+            ++cancelled_count;
+        }
+
+        const RawSnapshotResponse after_cancel = client.fetch("BTCUSDT", 100);
+        check(after_cancel.status == SnapshotFetchStatus::Cancelled);
+        check(after_cancel.payload.empty());
+    }
+
+    const auto total_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - race_start
+    ).count();
+
+    std::cout << "[completion-vs-cancel] iterations=" << iterations
+              << ", success=" << success_count
+              << ", cancelled=" << cancelled_count
+              << ", elapsed=" << total_ms << " ms\n";
+}
+
 } // namespace
 
 int main() {
-    const TlsMaterial tls = generate_localhost_tls_material();
+    const TlsMaterial tls = load_test_tls_material();
 
     test_timeout_then_retry_same_client(tls);
     test_cancel_from_other_thread_and_post_cancel_fetch(tls);
+    test_completion_vs_cancel_race(tls);
 
     std::cout << "All Depth Snapshot Client tests passed!\n";
     return 0;

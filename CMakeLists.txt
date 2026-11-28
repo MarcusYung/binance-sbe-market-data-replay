@@ -367,10 +367,16 @@ if(BUILD_TESTING)
         COMMAND snapshot_mailbox_test
     )
 
-    # Depth snapshot client local HTTPS regression test
+# Depth snapshot client local HTTPS regression test
     add_executable(
         depth_snapshot_client_test
         tests/depth_snapshot_client_test.cpp
+    )
+
+    target_compile_definitions(
+        depth_snapshot_client_test
+        PRIVATE
+            MD_TEST_CERT_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/certs"
     )
 
     target_link_libraries(
@@ -386,5 +392,11 @@ if(BUILD_TESTING)
     add_test(
         NAME depth_snapshot_client_test
         COMMAND depth_snapshot_client_test
+    )
+
+    set_tests_properties(
+        depth_snapshot_client_test
+        PROPERTIES
+            TIMEOUT 15
     )
 endif()

@@ -8,6 +8,15 @@ namespace asio = boost::asio;
 
 namespace md::network {
 
+struct ActiveIoGuard {
+    std::mutex& mutex;
+    bool& op_active;
+    ~ActiveIoGuard() {
+        std::lock_guard<std::mutex> lock(mutex);
+        io_active = false;
+    }
+};
+
 // Constructor
 BinanceSbeWebSocket::BinanceSbeWebSocket(
     std::string host,
@@ -233,7 +242,32 @@ void BinanceSbeWebSocket::close() {
 void BinanceSbeWebSocket::cancel() noexcept {
     std::lock_guard<std::mutex> lock(state_mutex_);
     cancelled_ = true;
-    ioc_.stop();
+    if (io_active_ && !cancel_posted_) {
+        cancel_posted_ = true;
+        try {
+            asio::post(ioc_.get_executor(), [this]() noexcept {
+                on_cancel();
+            });
+        } catch (...) {}
+    }
+}
+
+void on_cancel() noexcept {
+    op_cancelled_ = true;
+    abort_pending_io();
+}
+
+void abort_pending_io() noexcept {
+    ignore_exceptions(timer_.cancel());
+    ignore_exceptions(resolver_.cancel());
+
+    boost::system::error_code ec;
+    ignore_exceptions(ws_.next_layer().next_layer().close(ec));
+}
+
+template <class F>
+static void ignore_exceptions(F&& f) noexcept {
+    try { f(); } catch (...) {}
 }
 
 } // md::network

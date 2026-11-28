@@ -45,7 +45,8 @@ public:
         std::string port, 
         std::string target, 
         std::string api_key,
-        std::chrono::milliseconds connect_timeout = std::chrono::seconds(10)    
+        std::chrono::milliseconds connect_timeout = std::chrono::seconds(10),
+        std::string ca_cert_pem = {}
     );
 
     ~BinanceSbeWebSocket();
@@ -97,20 +98,40 @@ public:
     void close();
 
 private:
+
+    static boost::asio::ssl::context make_ssl_context(
+        const std::string& ca_cert_pem,
+        bool& init_failed
+    );
+
+    void on_cancel() noexcept;
+    void abort_pending_io() noexcept;
+    void drain_ioc(std::exception_ptr& first_exception) noexcept;
+
+    WsReadStatus read_into_buffer() noexcept;
+
     std::string host_;
     std::string port_;
     std::string target_;
     std::string api_key_;
     std::chrono::milliseconds connect_timeout_;
+    std::string ca_cert_pem_;
+    bool tls_init_failed_ = false;
+
     std::mutex state_mutex_;
-    bool cancelled_ = false;
+    bool cancelled_     = false;
+    bool io_active_     = false;
+    bool cancel_posted_ = false;
+
+    // Touched only on the owning executor thread
+    bool op_cancelled_ = false;
 
     boost::asio::io_context ioc_;
     boost::asio::ssl::context ctx_;
+    boost::asio::steady_timer timer_;
+    boost::asio::ip::tcp::resolver resolver_;
     boost::beast::websocket::stream<boost::asio::ssl::stream<boost::asio::ip::tcp::socket>> ws_;
     boost::beast::flat_buffer buffer_;
-
-    WsReadStatus read_into_buffer() noexcept;
 };
 
 

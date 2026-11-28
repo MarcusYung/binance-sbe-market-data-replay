@@ -56,22 +56,23 @@ public:
         std::exception_ptr first_exception;
         
         // Drain all handlers. Keep only the first exception; ignore any that cleanup throws.
-        while(true) {
-            try{
+        while (true) {
+            try {
                 ioc_.run();
                 break;
             } catch (...) {
-                if (!first_error) {
-                    first_error = std::current_exception();
-                    terminal_   = true;
+                if (!first_exception) {
+                    first_exception = std::current_exception();
+                    terminal_ = true;
                     abort_pending_io();
                 }
             }
         }
 
-        if (first_error)
-            std::rethrow_exception(first_error);
-
+        if (first_exception) {
+            std::rethrow_exception(first_exception);
+        }
+        
         return std::move(result_);
     }
 
@@ -326,13 +327,14 @@ private:
     }
 
     void abort_pending_io() noexcept {
-        try{
-        deadline_timer_.cancel();
-        resolver_.cancel();
-        beast::get_lowest_layer(stream_).close();
-        } catch (...) {
-            // Best-effort cleanup: nothing useful to do on failure
-        }
+        ignore_exceptions([&] { deadline_timer_.cancel(); });
+        ignore_exceptions([&] { resolver_.cancel(); });
+        ignore_exceptions([&] { beast::get_lowest_layer(stream_).close(); });
+    }
+
+    template <class F>
+    static void ignore_exceptions(F&& f) noexcept {
+        try { f(); } catch (...) {}
     }
 
     std::string host_;
