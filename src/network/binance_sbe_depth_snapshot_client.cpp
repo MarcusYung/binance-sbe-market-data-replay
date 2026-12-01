@@ -72,7 +72,7 @@ public:
         if (first_exception) {
             std::rethrow_exception(first_exception);
         }
-        
+
         return std::move(result_);
     }
 

@@ -17,6 +17,119 @@ struct ActiveIoGuard {
     }
 };
 
+enum class ConnectOutcome {
+    Pending,
+    Connected,
+    TimedOut,
+    Cancelled,
+    ResolveFailed,
+    ConnectFailed,
+    TlsFailed,
+    WsHandshakeFailed
+};
+
+struct BinanceSbeWebSocket::ConnectOp {
+    BinanceSbeWebSocket& owner;
+    ConnectOutcome outcome = ConnectOutcome::Pending;
+    bool terminal = false;
+
+    void start() {
+        if (owner.op_cancelled_) {
+            finish(ConnectOutcome::Cancelled);
+            return;
+        }
+
+        // Arm whole-connect deadline timer
+        owner.timer_.expires_after(owner.connect_timeout_);
+        owner.timer_.async_wait(
+            [this](const boost::system::error_code& ec) {
+                on_timeout(ec);
+            }
+        );
+
+        // Starts DNS resolve
+        onwer.resolver_.async_resolve(
+            owner.host_,
+            owner.port_,
+            [this](
+                const boost::system::error_code& ec,
+                asio::ip::tcp::resolver::results_type results
+            ) {
+                on_resolve(ec, std::move(results));
+            }
+        );
+    }
+
+    void on_timeout(const boost::system::error_code& ec) {
+        if (ec || terminal_) {
+            return;
+        }
+
+        finish(ConnectOutcome::TimedOut);
+    }
+
+    void on_resolve(
+        const boost::system::error_code& ec,
+        aiso::ip::tcp::resolver::results_type results
+    ) {
+        if (terminal_ || owner.op_cancelled_) {
+            return;
+        }
+
+        if (ec) {
+            finish(ConnectOutcome::ResolveFailed);
+            return;
+        }
+
+        asio::async_connect(
+            owner.ws_.next_layer().next_layer(),
+            results,
+            [this](const boost::system::error_code& connect_ec,
+                   const asio::ip::tcp::endpoint& ep) {
+                    on_connect(connect_ec, ep);
+            }
+        );
+    }
+
+    void on_connect(
+        const boost::system::error_code& ec,
+        const asio::ip::tcp::endpoint&
+    ) {
+        if (terminal || owner.op_cancelled_) {
+            return;
+        }
+
+        if (ec) {
+            finish(ConnectOutcome::ResolveFailed);
+            return;
+        }
+
+        if (!SSL_set_tlsext_host_name(owner.ws_.next_layer().native_handle(), owner.host_.c_str())) {
+            finish(ConnectOutcome::TlsFailed);
+            return;
+        }
+
+        owner.ws_.next_layer().set_verify_callback(asio::ssl::host_name_verification(owner.host_));
+        owner.ws_.next_layer().async_handshake(asio::ssl::stream_base::client,
+            [this](const boost::system::errorcode& hs_ec) {
+                on_tls_handshake(hs_ec);
+            });
+    }
+
+    void on_tls_handshake(const boost::system::error_code& ec) {
+        if (terminal_ || owner.op_cancelled_) {
+            return;
+        }
+
+        if (ec) {
+            finish(ConnectOutcome::TlsFailed);
+            return;
+        }
+
+        
+    }
+}
+
 // Constructor
 BinanceSbeWebSocket::BinanceSbeWebSocket(
     std::string host,
@@ -39,18 +152,9 @@ BinanceSbeWebSocket::BinanceSbeWebSocket(
 BinanceSbeWebSocket::~BinanceSbeWebSocket() = default;
 
 void BinanceSbeWebSocket::connect() {
-    // resolver translate human-readable web addresses into computer-readable IP addresses
-    boost::asio::ip::tcp::resolver resolver(ioc_);
 
-    // TSL Hostname verficiation config
-    ws_.next_layer().set_verify_callback(boost::asio::ssl::host_name_verification(host_));
-    ws_.next_layer().set_verify_mode(boost::asio::ssl::verify_peer);
-
-    // Configure SNI so that the server know which certificate to serve
-    if (!SSL_set_tlsext_host_name(ws_.next_layer().native_handle(), host_.c_str())) {
-        boost::system::error_code ec{static_cast<int>(::ERR_get_error()),
-            boost::asio::error::get_ssl_category()};
-        throw std::runtime_error("Failed to set SNI: " + ec.message());
+    if (tls_init_failed_) {
+        throw std::runtime_error("WebSocket TLS context init failed");
     }
 
     // Add the API-key header
@@ -59,6 +163,30 @@ void BinanceSbeWebSocket::connect() {
             req.set("X-MBX-APIKEY", this->api_key_);
         }
     ));
+
+    auto start() = [] () {
+        if (op_cancelled_) {
+            outcome = ConnectOutcome::Cancelled;
+            return;
+        }
+
+        timer_.expires_after(connect_timeout_);
+        timer_.async_wait(
+            () [] {
+                !terminal = true;
+                outcome = ConnectOutcome::TimedOut;
+                abort_pending_io();
+            }
+        )
+
+        resolver_.async_resolve(host_, port_, 
+            [self = shared_from_this()](const auto)
+        
+        
+        );
+
+
+    }
 
     // Checks cancelled_ and restarts ioc_ before launching an async operation
     auto prepare_step = [&]() -> bool {
@@ -252,17 +380,32 @@ void BinanceSbeWebSocket::cancel() noexcept {
     }
 }
 
-void on_cancel() noexcept {
+void BinanceSbeWebSocket::on_cancel() noexcept {
     op_cancelled_ = true;
     abort_pending_io();
 }
 
-void abort_pending_io() noexcept {
+void BinanceSbeWebSocket::abort_pending_io() noexcept {
     ignore_exceptions(timer_.cancel());
     ignore_exceptions(resolver_.cancel());
 
     boost::system::error_code ec;
     ignore_exceptions(ws_.next_layer().next_layer().close(ec));
+}
+
+void BinanceSbeWebSocket::drain_ioc(std::exception_ptr& first_exception) noexcept {
+    while (true) {
+        try {
+            ioc_.run();
+            break;
+        } catch (...) {
+            if (!first_exception) {
+                first_exception = std::current_exception();
+                op_cancelled_ = true;
+                abort_pending_io();
+            }
+        }
+    }
 }
 
 template <class F>
