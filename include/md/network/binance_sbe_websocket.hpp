@@ -99,6 +99,8 @@ public:
 
 private:
 
+    struct ConnectOp;
+    
     static boost::asio::ssl::context make_ssl_context(
         const std::string& ca_cert_pem,
         bool& init_failed

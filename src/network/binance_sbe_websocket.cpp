@@ -282,9 +282,9 @@ WsReadStatus BinanceSbeWebSocket::read_into_buffer() noexcept {
             if (cancelled_) {
                 return WsReadStatus::Cancelled;
             }
-            op_cancelled_ = false;
+            op_cancelled_  = false;
             ioc_.restart();
-            io_active = true;
+            io_active_     = true;
             cancel_posted_ = false;
         }
 
@@ -296,11 +296,23 @@ WsReadStatus BinanceSbeWebSocket::read_into_buffer() noexcept {
                 buffer_.consume(buffer_.size());
                 status = WsReadStatus::Cancelled;
             } else if (read_ec) {
-                
+                buffer_.consume(buffer_.size());
+                status = WsReadStatus::Error;
+            } else {
+                status = WsReadStatus::Success;
             }
-        })
+        });
 
+        std::exception_ptr first_exception;
+        drain_ioc(first_exception);
+        if (first_exception) {
+            buffer_.consume(buffer_.size());
+            return WsReadStatus::Error;
+        }
+
+        return status;
     } catch (...) {
+        buffer_.consume(buffer_.size());
         return WsReadStatus::Error;
     }
 }
@@ -313,36 +325,56 @@ void BinanceSbeWebSocket::close() {
             ws_.next_layer().next_layer().close(ec);
             return;
         }
+        op_cancelled_  = false;
         ioc_.restart();
+        io_active_     = true;
+        cancel_posted_ = false;
     }
 
-    boost::system::error_code ec;
-    bool done = false;
+    ActiveIoGuard active_guard{state_mutex_, io_active_};
 
+    bool done = false;
+    boost::system::error_code close_ec;
+
+    // Bound graceful WebSocket close handshake to 2 seconds
+    timer_.expires_after(std::chrono::seconds(2));
+    timer_.async_wait([&](const boost::system::error_code& timer_ec) {
+        if (!timer_ec && !done) {
+            abort_pending_io();
+        }
+    });
+
+    // Initiate graceful WebSocket close handshake
     ws_.async_close(
         boost::beast::websocket::close_code::normal,
-        [&](const boost::system::error_code& close_ec) {
-            ec   = close_ec;
-            done = true;
+        [&](const boost::system::error_code& ec) {
+            done     = true;
+            close_ec = ec;
+            ignore_exceptions([&] { timer_.cancel(); });
         }
     );
 
-    ioc_.run_for(std::chrono::seconds(2));
-    
-    if (!done) {
-        boost::system::error_code close_ec;
-        ws_.next_layer().next_layer().close(close_ec);
-        ioc_.restart();
-        ioc_.run_for(std::chrono::milliseconds(50));
-        return;
+    std::exception_ptr first_exception;
+    drain_ioc(first_exception);
+
+    // Ensure the underlying TCP socket is closed even if handshake timed out or failed
+    ignore_exceptions([&] {
+        boost::system::error_code ec;
+        ws_.next_layer().next_layer().close(ec);
+    });
+
+    if (first_exception) {
+        std::rethrow_exception(first_exception);
     }
 
-    if (!ec || ec == boost::asio::ssl::error::stream_truncated) {
+    if (!close_ec || close_ec == asio::ssl::error::stream_truncated) {
         std::cout << "WebSocket closed normally\n";
         return;
     }
 
-    std::cerr << "WebSocket closed with error: " << ec.message() << '\n';
+    if (!op_cancelled_) {
+        std::cerr << "WebSocket closed with error: " << close_ec.message() << '\n';
+    }
 }
 
 void BinanceSbeWebSocket::cancel() noexcept {

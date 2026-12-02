@@ -399,4 +399,37 @@ if(BUILD_TESTING)
         PROPERTIES
             TIMEOUT 15
     )
+
+# Binance SBE WebSocket local WSS regression test
+    add_executable(
+        binance_sbe_websocket_test
+        tests/binance_sbe_websocket_test.cpp
+    )
+
+    target_compile_definitions(
+        binance_sbe_websocket_test
+        PRIVATE
+            MD_TEST_CERT_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/certs"
+    )
+
+    target_link_libraries(
+        binance_sbe_websocket_test
+        PRIVATE
+            md::network
+            md_project_warnings
+            OpenSSL::SSL
+            OpenSSL::Crypto
+            Threads::Threads
+    )
+
+    add_test(
+        NAME binance_sbe_websocket_test
+        COMMAND binance_sbe_websocket_test
+    )
+
+    set_tests_properties(
+        binance_sbe_websocket_test
+        PROPERTIES
+            TIMEOUT 15
+    )
 endif()
