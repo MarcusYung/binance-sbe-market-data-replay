@@ -335,26 +335,33 @@ void BinanceSbeWebSocket::close() {
 
     bool done = false;
     boost::system::error_code close_ec;
-
-    // Bound graceful WebSocket close handshake to 2 seconds
-    timer_.expires_after(std::chrono::seconds(2));
-    timer_.async_wait([&](const boost::system::error_code& timer_ec) {
-        if (!timer_ec && !done) {
-            abort_pending_io();
-        }
-    });
-
-    // Initiate graceful WebSocket close handshake
-    ws_.async_close(
-        boost::beast::websocket::close_code::normal,
-        [&](const boost::system::error_code& ec) {
-            done     = true;
-            close_ec = ec;
-            ignore_exceptions([&] { timer_.cancel(); });
-        }
-    );
-
     std::exception_ptr first_exception;
+
+    try {
+        // Bound graceful WebSocket close handshake to 2 seconds
+        timer_.expires_after(std::chrono::seconds(2));
+        timer_.async_wait([&](const boost::system::error_code& timer_ec) {
+            if (!timer_ec && !done) {
+                abort_pending_io();
+            }
+        });
+
+        // Initiate graceful WebSocket close handshake
+        ws_.async_close(
+            boost::beast::websocket::close_code::normal,
+            [&](const boost::system::error_code& ec) {
+                done     = true;
+                close_ec = ec;
+                ignore_exceptions([&] { timer_.cancel(); });
+            }
+        );
+
+    } catch (...) {
+        first_exception = std::current_exception();
+        op_cancelled_ = true;
+        abort_pending_io();
+    }
+
     drain_ioc(first_exception);
 
     // Ensure the underlying TCP socket is closed even if handshake timed out or failed

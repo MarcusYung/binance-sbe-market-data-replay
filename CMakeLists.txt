@@ -162,6 +162,7 @@ add_executable(
     app/live_main.cpp
     src/decoder/binance_sbe_depth_snapshot_decoder.cpp
     src/market_data/depth_synchronizer.cpp
+    src/market_data/order_book.cpp
 )
 
 target_link_libraries(
@@ -219,7 +220,7 @@ target_link_libraries(
 
 if(BUILD_TESTING)
 
-    # spsc ring buffer test
+# spsc ring buffer test
     add_executable(
         spsc_ring_buffer_test
         tests/spsc_ring_buffer_test.cpp
@@ -238,7 +239,7 @@ if(BUILD_TESTING)
         COMMAND spsc_ring_buffer_test
     )
 
-    # frame recording test
+# frame recording test
     add_executable(
         frame_recording_test
         tests/frame_recording_test.cpp
@@ -256,7 +257,7 @@ if(BUILD_TESTING)
         COMMAND frame_recording_test
     )
 
-    # Binance SBE decoder test
+# Binance SBE decoder test
     add_executable(
         binance_sbe_decoder_test
         tests/binance_sbe_decoder_test.cpp
@@ -274,10 +275,10 @@ if(BUILD_TESTING)
         COMMAND binance_sbe_decoder_test
     )
 
-    # Sequence validator test
+# Sequence validator test
     add_executable(
         sequence_validator_test
-        tests/sequence_validator_test.cpp # FIX 1: Point to the correct file!
+        tests/sequence_validator_test.cpp
     )
 
     target_link_libraries(
@@ -292,7 +293,7 @@ if(BUILD_TESTING)
         COMMAND sequence_validator_test
     )
 
-    # Depth snapshot model test
+# Depth snapshot model test
     add_executable(
         depth_snapshot_test
         tests/depth_snapshot_test.cpp
@@ -310,7 +311,7 @@ if(BUILD_TESTING)
         COMMAND depth_snapshot_test
     )
     
-    # Depth snapshot decoder test
+# Depth snapshot decoder test
     add_executable(
         depth_snapshot_decoder_test
         tests/depth_snapshot_decoder_test.cpp
@@ -329,7 +330,7 @@ if(BUILD_TESTING)
         COMMAND depth_snapshot_decoder_test
     )
 
-    # Depth synchronizer test
+# Depth synchronizer test
     add_executable(
         depth_synchronizer_test
         tests/depth_synchronizer_test.cpp
@@ -348,7 +349,7 @@ if(BUILD_TESTING)
         COMMAND depth_synchronizer_test
     )
     
-    # Snapshot mailbox test
+# Snapshot mailbox test
     add_executable(
         snapshot_mailbox_test
         tests/snapshot_mailbox_test.cpp
@@ -431,5 +432,25 @@ if(BUILD_TESTING)
         binance_sbe_websocket_test
         PROPERTIES
             TIMEOUT 15
+    )
+
+# Order book unit test
+    add_executable(
+        order_book_test
+        tests/order_book_test.cpp
+        src/market_data/depth_synchronizer.cpp
+        src/market_data/order_book.cpp
+    )
+
+    target_link_libraries(
+        order_book_test
+        PRIVATE
+            md::headers
+            md_project_warnings
+    )
+
+    add_test(
+        NAME order_book_test
+        COMMAND order_book_test
     )
 endif()

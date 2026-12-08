@@ -18,6 +18,13 @@
 // custom
 #include "md/transport/frame.hpp"
 
+/*
+    Threading contract:
+    connect(), read(), and close() are not thread-safe with each other and must run
+    on a single owning thread (call close() only after the producer thread has joined)
+    Only cancel() may be called concurrently from another thread
+*/
+
 namespace md::network{
 
 enum class WsReadStatus {

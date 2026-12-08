@@ -470,7 +470,7 @@ void test_stalled_upgrade_cancel_and_timeout(const TlsMaterial& tls) {
     }
 }
 
-void test_receive_binary_frame_and_clean_close(const TlsMaterial& tls) {
+void test_receive_binary_frame_and_close_returns(const TlsMaterial& tls) {
     const std::vector<std::uint8_t> expected = {0xAA, 0xBB, 0xCC, 0xDD, 0x11, 0x22};
     LocalWssFixture fixture(tls, WsServerMode::SendOneBinaryFrame, expected);
 
@@ -506,7 +506,7 @@ int main() {
 
     test_cancel_pending_read_lets_producer_join(tls);
     test_stalled_upgrade_cancel_and_timeout(tls);
-    test_receive_binary_frame_and_clean_close(tls);
+    test_receive_binary_frame_and_close_returns(tls);
 
     std::cout << "All WebSocket tests passed!\n";
     return 0;
