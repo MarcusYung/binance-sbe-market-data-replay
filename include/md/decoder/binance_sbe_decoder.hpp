@@ -130,6 +130,7 @@ private:
         if (raw_first_id < 0 || raw_last_id < 0) {
             return DecodeStatus::MalformedMessage;
         }
+        
         depth_event.first_update_id      = static_cast<std::uint64_t>(raw_first_id);
         depth_event.last_update_id       = static_cast<std::uint64_t>(raw_last_id);
         depth_event.price_exponent       = sbe_event.priceExponent();

@@ -5,3 +5,4 @@ repomix-output.xml
 build-release
 build-asan
 tests/certs/*
+.repomixignore

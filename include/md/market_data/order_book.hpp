@@ -26,9 +26,7 @@ public:
     OrderBook() = default;
 
     [[nodiscard]] bool install_snapshot(const DepthSnapshot& snapshot);
-
     [[nodiscard]] bool apply_event(const Event& event);
-
     [[nodiscard]] bool mark_live() noexcept;
 
     void invalidate() noexcept;

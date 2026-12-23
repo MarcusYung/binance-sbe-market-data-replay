@@ -9,6 +9,7 @@
 #include <thread>
 #include <utility>
 #include <functional>
+#include <optional>
 
 #include "md/decoder/binance_sbe_decoder.hpp"
 #include "md/decoder/binance_sbe_depth_snapshot_decoder.hpp"
@@ -19,6 +20,7 @@
 #include "md/network/snapshot_mailbox.hpp"
 #include "md/recording/frame_recorder.hpp"
 #include "md/transport/spsc_ring_buffer.hpp"
+#include "md/market_data/order_book.hpp"
 
 namespace {
 
@@ -67,6 +69,15 @@ struct LiveSessionResult {
     std::uint64_t approved_events             = 0;
     std::uint64_t live_events_after_sync      = 0;
     std::uint64_t stale_events                = 0;
+
+    bool book_live                            = false;
+    std::uint64_t book_last_applied_update_id = 0;
+    std::size_t book_bid_levels               = 0;
+    std::size_t book_ask_levels               = 0;
+    std::int8_t book_price_exponent           = 0;
+    std::int8_t book_quantity_exponent        = 0;
+    std::optional<md::market_data::PriceLevelUpdate> best_known_bid;
+    std::optional<md::market_data::PriceLevelUpdate> best_known_ask;
 };
 
 struct SessionThreadsGuard {
@@ -84,7 +95,7 @@ struct SessionThreadsGuard {
 };
 
 LiveSessionResult run_live_session(const LiveSessionConfig& config) {
-    using WsFrame = md::transport::Frame<4096>;
+    using WsFrame = md::transport::Frame<16384>;
     using WsQueue = md::transport::SPSCRingBuffer<WsFrame, 256>;
     using md::market_data::SyncAction;
     using md::network::SnapshotFetchStatus;
@@ -156,16 +167,55 @@ LiveSessionResult run_live_session(const LiveSessionConfig& config) {
 
     // Consumer Thread: exclusively owns FrameRecorder, BinanceSbeDecoder, and DepthSynchronizer
     auto consumer_task = [&] {
+        md::market_data::OrderBook book;
         try {
             md::recording::FrameRecorder recorder(config.record_path);
             md::decoder::BinanceSbeDecoder stream_decoder(config.symbol);
             md::market_data::DepthSynchronizer sync;
 
-            auto drain_approved_events = [&] {
+            // apply -> verify -> clear Helper
+            auto apply_ready_events = [&](bool mark_live_after) -> bool {
                 const auto& ready = sync.ready_events();
+
+                // Apply every approved event in order
+                for(const auto& ev: ready) {
+                    if (!book.apply_event(ev)) {
+                        book.invalidate();
+                        request_stop("OrderBook failed to apply approved event", false);
+                        return false;
+                    }
+                }
+
+                // Verify book state matches synchronizer state
+                if (book.last_applied_update_id() != sync.last_update_id()) {
+                    book.invalidate();
+                    request_stop("OrderBook last applied ID diverged from synchronizer", false);
+                    return false;
+                }
+
+                // Promote to Live only after the entire batch succeeded
+                if (mark_live_after && !book.mark_live()) {
+                    book.invalidate();
+                    request_stop("OrderBook failed to enter Live state", false);
+                    return false;
+                }
+
+                // Record counts before clearing ready_events()
                 result.approved_events += ready.size();
                 sync.clear_ready_events();
                 result.final_update_id = sync.last_update_id();
+                return true;
+            };
+
+            auto publish_final_book_snapshot = [&] () {
+                result.book_live = book.is_live();
+                result.book_last_applied_update_id = book.last_applied_update_id();
+                result.book_bid_levels = book.bid_level_count();
+                result.book_ask_levels = book.ask_level_count();
+                result.book_price_exponent = book.price_exponent();
+                result.book_quantity_exponent = book.quantity_exponent();
+                result.best_known_bid = book.best_bid();
+                result.best_known_ask = book.best_ask();
             };
 
             while (!stop_requested.load()) {
@@ -174,6 +224,7 @@ LiveSessionResult run_live_session(const LiveSessionConfig& config) {
                 
                 if (maybe_snap) {
                     if (!maybe_snap->success()) {
+                        book.invalidate();
                         request_stop(
                             std::string("REST snapshot failed: ") + md::network::to_string(maybe_snap->status),
                             false
@@ -184,52 +235,65 @@ LiveSessionResult run_live_session(const LiveSessionConfig& config) {
                     const SyncAction snap_action =
                         sync.on_snapshot(std::move(maybe_snap->snapshot));
 
-                    switch (snap_action) {
-                        case SyncAction::EnteredLive:
-                            result.snapshots_accepted++;
-                            result.accepted_snapshot_update_id =
-                                sync.accepted_snapshot()->last_update_id;
-                            result.reached_live = true;
-                            drain_approved_events();
-                            std::cout << "Snapshot bridged buffered events and entered Live\n";
+                switch (snap_action) {
+                    case SyncAction::EnteredLive:
+                        result.snapshots_accepted++;
+                        result.accepted_snapshot_update_id = sync.accepted_snapshot()->last_update_id;
+                        if (!book.install_snapshot(*sync.accepted_snapshot())) {
+                            book.invalidate();
+                            request_stop("OrderBook failed to install snapshot", false);
                             break;
-
-                        case SyncAction::SnapshotAccepted:
-                            result.snapshots_accepted++;
-                            result.accepted_snapshot_update_id =
-                                sync.accepted_snapshot()->last_update_id;
-                            std::cout << "Snapshot accepted (waiting for live bridge event)\n";
+                        }
+                        if (!apply_ready_events(true)) {
                             break;
+                        }
+                        result.reached_live = true;
+                        std::cout << "Snapshot bridged buffered events and entered Live\n";
+                        break;
 
-                        case SyncAction::DiscardedStale:
-                            result.snapshots_rejected_stale++;
-                            if (result.snapshots_requested < config.max_snapshot_attempts) {
-                                result.snapshots_requested++;
-                                need_snapshot.store(true);
-                                std::cout << "Snapshot was older than buffered stream; requesting new snapshot\n";
-                            } else {
-                                request_stop(
-                                    "Snapshot retry limit exceeded (snapshots too old)",
-                                    false
-                                );
-                            }
+                    case SyncAction::SnapshotAccepted:
+                        result.snapshots_accepted++;
+                        result.accepted_snapshot_update_id = sync.accepted_snapshot()->last_update_id;
+                        if (!book.install_snapshot(*sync.accepted_snapshot())) {
+                            book.invalidate();
+                            request_stop("OrderBook failed to install snapshot", false);
                             break;
+                        }
+                        std::cout << "Snapshot accepted (waiting for live bridge event)\n";
+                        break;
 
-                        case SyncAction::SnapshotIgnored:
-                            break;
-
-                        default:
+                    case SyncAction::DiscardedStale:
+                        result.snapshots_rejected_stale++;
+                        if (result.snapshots_requested < config.max_snapshot_attempts) {
+                            result.snapshots_requested++;
+                            need_snapshot.store(true);
+                            std::cout << "Snapshot was older than buffered stream; requesting new snapshot\n";
+                        } else {
+                            book.invalidate();
                             request_stop(
-                                "Synchronizer entered ResyncRequired on snapshot",
+                                "Snapshot retry limit exceeded (snapshots too old)",
                                 false
                             );
-                            break;
-                    }
+                        }
+                        break;
+
+                    case SyncAction::SnapshotIgnored:
+                        break;
+
+                    default:
+                        book.invalidate();
+                        request_stop(
+                            "Synchronizer entered ResyncRequired on snapshot",
+                            false
+                        );
+                        break;
                 }
 
                 if (stop_requested.load()) {
                     break;
                 }
+
+            }
 
                 // Consume next WebSocket frame from the SPSC queue
                 const bool consumed = queue.try_consume([&](WsFrame& frame) {
@@ -242,10 +306,10 @@ LiveSessionResult run_live_session(const LiveSessionConfig& config) {
                     const auto decode_status = stream_decoder.decode(frame, depth_event);
 
                     if (decode_status != md::decoder::DecodeStatus::Success) {
+                        book.invalidate();
                         result.decode_failures++;
                         request_stop(
-                            std::string("Stream decode failed: ") +
-                                md::decoder::to_string(decode_status),
+                            std::string("Stream decode failed: ") + md::decoder::to_string(decode_status),
                             false
                         );
                         return;
@@ -264,14 +328,18 @@ LiveSessionResult run_live_session(const LiveSessionConfig& config) {
                             break;
 
                         case SyncAction::BridgeFound:
+                            if (!apply_ready_events(true)) {
+                                return;
+                            }
                             result.reached_live = true;
-                            drain_approved_events();
                             std::cout << "Live bridge event found and entered Live\n";
                             break;
 
                         case SyncAction::ReadyToApply:
+                            if (!apply_ready_events(false)) {
+                                return;
+                            }
                             result.reached_live = true;
-                            drain_approved_events();
                             result.live_events_after_sync++;
                             if (result.live_events_after_sync >= config.target_live_events) {
                                 request_stop("Target live events validated", true);
@@ -283,6 +351,7 @@ LiveSessionResult run_live_session(const LiveSessionConfig& config) {
                             break;
 
                         default:
+                            book.invalidate();
                             request_stop(
                                 "Synchronizer entered ResyncRequired on event",
                                 false
@@ -304,7 +373,11 @@ LiveSessionResult run_live_session(const LiveSessionConfig& config) {
             }
 
             recorder.flush();
+            if (book.is_live()) {
+                publish_final_book_snapshot();
+            }
         } catch (...) {
+            book.invalidate();
             request_stop("Consumer exception: " + current_exception_message(), false);
         }
     };
@@ -374,6 +447,16 @@ LiveSessionResult run_live_session(const LiveSessionConfig& config) {
         }
     }   // ~SessionThreadsGuard() automatically join all 3 threads
 
+    if (!result.completed_cleanly) {
+        result.book_live                    = false;
+        result.book_last_applied_update_id  = 0;
+        result.book_bid_levels              = 0;
+        result.book_ask_levels              = 0;
+        result.book_price_exponent          = 0;
+        result.book_quantity_exponent       = 0;
+        result.best_known_bid.reset();
+        result.best_known_ask.reset();
+    }
 
     ws_client.close();
     result.frames_received = frames_received_atomic.load(std::memory_order_relaxed);
@@ -381,6 +464,16 @@ LiveSessionResult run_live_session(const LiveSessionConfig& config) {
 }
 
 void print_session_summary(const LiveSessionResult& res) {
+    auto format_level = [&](const std::optional<md::market_data::PriceLevelUpdate>& level) -> std::string {
+        if (!res.book_live || !level.has_value()) {
+            return "N/A";
+        }
+        return "price=" + std::to_string(level->price) +
+            " (1e" + std::to_string(static_cast<int>(res.book_price_exponent)) + "), " +
+            "qty=" + std::to_string(level->qty) +
+            " (1e" + std::to_string(static_cast<int>(res.book_quantity_exponent)) + ")";
+    };
+
     std::cout << "\n=== Live Synchronization Summary ===\n"
               << "Status:                   " << (res.completed_cleanly ? "SUCCESS" : "FAILED") << '\n'
               << "Shutdown reason:          " << res.shutdown_reason << '\n'
@@ -397,7 +490,13 @@ void print_session_summary(const LiveSessionResult& res) {
               << "Final synchronized ID:    " << res.final_update_id << '\n'
               << "Approved events:          " << res.approved_events << '\n'
               << "Live events after sync:   " << res.live_events_after_sync << '\n'
-              << "Stale events:             " << res.stale_events << "\n\n";
+              << "Stale events:             " << res.stale_events << '\n'
+              << "Book live:                " << (res.book_live ? "Yes" : "No") << '\n'
+              << "Book last applied ID:     " << res.book_last_applied_update_id << '\n'
+              << "Book bid levels:          " << res.book_bid_levels << '\n'
+              << "Book ask levels:          " << res.book_ask_levels << '\n'
+              << "Best known bid:           " << format_level(res.best_known_bid) << '\n'
+              << "Best known ask:           " << format_level(res.best_known_ask) << "\n\n";
 }
 
 } // namespace
@@ -415,5 +514,5 @@ int main() {
     const LiveSessionResult result = run_live_session(config);
     print_session_summary(result);
 
-    return (result.completed_cleanly && result.reached_live) ? EXIT_SUCCESS : EXIT_FAILURE;
+    return (result.completed_cleanly && result.reached_live && result.book_live) ? EXIT_SUCCESS : EXIT_FAILURE;
 }
